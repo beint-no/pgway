@@ -3,5 +3,5 @@ plugins {
 }
 
 dependencies {
-    implementation("org.postgresql:postgresql:42.7.14")
+    implementation("org.postgresql:postgresql:42.7.15")
 }

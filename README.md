@@ -38,7 +38,7 @@ Requires **JDK 27** and **PostgreSQL 19 or higher**.
 
 ```kotlin
 plugins {
-    id("no.beint.pgway") version "3.2.0"
+    id("no.beint.pgway") version "3.2.1"
 }
 ```
 
@@ -73,7 +73,7 @@ pgway {
 
 ### Spring Boot 4 (`no.beint.pgway:spring`)
 
-Add `implementation("no.beint.pgway:spring:3.2.0")` alongside `org.postgresql:postgresql`. **Zero configuration** is needed for the default `public` schema. Available properties under `pgway.*`:
+Add `implementation("no.beint.pgway:spring:3.2.1")` alongside `org.postgresql:postgresql`. **Zero configuration** is needed for the default `public` schema. Available properties under `pgway.*`:
 
 | Property | Default | Purpose |
 |---|---|---|
