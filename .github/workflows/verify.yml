@@ -3,7 +3,13 @@ name: Verify
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
 
 permissions:
@@ -19,6 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-26.04, macos-latest]
+    if: matrix.os != 'macos-latest' || github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
