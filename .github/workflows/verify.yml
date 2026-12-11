@@ -24,8 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-latest]
-    if: matrix.os != 'macos-latest' || github.event_name != 'push'
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-26.04"]' || '["ubuntu-26.04", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
