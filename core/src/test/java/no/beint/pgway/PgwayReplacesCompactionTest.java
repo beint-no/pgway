@@ -17,6 +17,53 @@ import org.junit.jupiter.api.Test;
 class PgwayReplacesCompactionTest {
 
     @Test
+    void preservesOriginalHistoryWhenPendingScriptCannotBeParsed() throws Exception {
+        Pg19TestCluster pg = Pg19TestCluster.shared();
+        String db = pg.createDatabase("replaces_invalid_pending");
+        Pgway original = Pgway.configure()
+            .dataSource(pg.url(db), pg.user(), pg.password())
+            .source(InMemoryMigrationSource.ofStrings(Map.of(
+                "V1__init.sql", "CREATE TABLE t (id int PRIMARY KEY);",
+                "V2__add.sql", "ALTER TABLE t ADD COLUMN name text;"
+            )))
+            .create();
+        var applied = original.migrate().applied();
+        String compacted = "-- pgway: replaces=V2:" + Pgway.historyChainChecksum(applied)
+            + "\nCREATE TABLE t (id int PRIMARY KEY, name text);";
+        Pgway upgraded = Pgway.configure()
+            .dataSource(pg.url(db), pg.user(), pg.password())
+            .source(InMemoryMigrationSource.ofStrings(Map.of(
+                "V1__init.sql", compacted,
+                "V2__bad.sql", "SELECT 'unterminated"
+            )))
+            .create();
+
+        assertThrows(PgwayValidationException.class, upgraded::migrate);
+        try (Connection conn = pg.connect(db)) {
+            assertEquals(applied, SchemaHistoryRepository.readHistory(conn, "public", PgwayConfig.HISTORY_TABLE));
+        }
+    }
+
+    @Test
+    void recognizesMixedCaseReplacesDirectiveDuringValidationAndMigration() throws Exception {
+        Pg19TestCluster pg = Pg19TestCluster.shared();
+        String db = pg.createDatabase("replaces_mixed_case");
+        String sql = "CREATE TABLE t (id int PRIMARY KEY);";
+        var applied = Pgway.configure()
+            .dataSource(pg.url(db), pg.user(), pg.password())
+            .source(InMemoryMigrationSource.ofStrings(Map.of("V1__init.sql", sql)))
+            .create().migrate().applied();
+        String compacted = "-- PgWay: REPLACES=V1:" + Pgway.historyChainChecksum(applied) + "\n" + sql;
+        Pgway upgraded = Pgway.configure()
+            .dataSource(pg.url(db), pg.user(), pg.password())
+            .source(InMemoryMigrationSource.ofStrings(Map.of("V1__init.sql", compacted)))
+            .create();
+
+        assertTrue(upgraded.validate().valid());
+        assertEquals(1, upgraded.migrate().compactedFromVersion());
+    }
+
+    @Test
     void seamlesslyCompactsExistingV1ThroughV5HistoryAndRunsPendingV2() throws Exception {
         Pg19TestCluster pg = Pg19TestCluster.shared();
         String db = pg.createDatabase("replaces_happy");

@@ -19,6 +19,19 @@ import org.junit.jupiter.api.io.TempDir;
 class MigrationLoaderTest {
 
     @Test
+    void reportsOversizedTimeoutsAsValidationIssues() {
+        var result = Pgway.validateSource(InMemoryMigrationSource.ofStrings(Map.of(
+            "V1__lock.sql", "-- pgway: lock_timeout=2147483648ms\nSELECT 1;",
+            "V2__statement.sql", "-- pgway: statement_timeout=9223372036854775807h\nSELECT 2;",
+            "V3__limit.sql", "-- pgway: lock_timeout=2147483647ms\nSELECT 3;"
+        )));
+        assertEquals(2, result.issues().size());
+        assertTrue(result.issues().stream().allMatch(i -> i.code() == ValidationErrorCode.INVALID_SQL_SCRIPT));
+        assertTrue(result.issues().getFirst().message().contains("V1__lock.sql:1"));
+        assertTrue(result.issues().getLast().message().contains("V2__statement.sql:1"));
+    }
+
+    @Test
     void enforcesPostgres19OrHigher() {
         SchemaHistoryRepository.validateServerVersion(190000, "PostgreSQL 19.0");
         SchemaHistoryRepository.validateServerVersion(190005, "PostgreSQL 19.5");
