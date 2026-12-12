@@ -498,13 +498,20 @@ public final class SqlScriptParser {
                 "Duration for '" + key + "' requires a unit (ms, s, m, min, h): " + raw
             );
         }
-        return switch (unit) {
-            case "ms" -> Duration.ofMillis(amount);
-            case "s" -> Duration.ofSeconds(amount);
-            case "m", "min" -> Duration.ofMinutes(amount);
-            case "h" -> Duration.ofHours(amount);
+        // Both PostgreSQL timeout settings are signed 32-bit millisecond values.
+        int millisPerUnit = switch (unit) {
+            case "ms" -> 1;
+            case "s" -> 1_000;
+            case "m", "min" -> 60_000;
+            case "h" -> 3_600_000;
             default -> throw new PgwaySqlParseException(scriptName, line, "Unknown duration unit: " + unit);
         };
+        if (amount > Integer.MAX_VALUE / millisPerUnit) {
+            throw new PgwaySqlParseException(
+                scriptName, line, "Duration for '" + key + "' exceeds PostgreSQL's 2147483647ms limit: " + raw
+            );
+        }
+        return Duration.ofMillis(amount * millisPerUnit);
     }
 
     private static String matchDollarQuoteTag(String sql, int start) {

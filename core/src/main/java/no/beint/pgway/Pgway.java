@@ -109,18 +109,14 @@ public final class Pgway {
                         config.schema(),
                         PgwayConfig.HISTORY_TABLE
                     );
-                    if (validateAgainstHistory(loaded.scripts(), historyProbe).isEmpty()) {
-                        HistoryIndex index = indexHistory(historyProbe);
-                        if (hasNoPending(loaded.scripts(), index)) {
-                            Duration totalDuration = Duration.ofNanos(System.nanoTime() - startNanos);
-                            return new MigrationResult(
-                                List.of(),
-                                loaded.scripts().size(),
-                                index.highestVersion(),
-                                totalDuration,
-                                0
-                            );
-                        }
+                    if (historyMatches(loaded.scripts(), historyProbe)) {
+                        return new MigrationResult(
+                            List.of(),
+                            historyProbe.size(),
+                            historyProbe.isEmpty() ? 0 : historyProbe.getLast().version(),
+                            Duration.ofNanos(System.nanoTime() - startNanos),
+                            0
+                        );
                     }
                 }
 
@@ -167,45 +163,25 @@ public final class Pgway {
 
                 int compactedFromVersion = 0;
                 ReplacesHistory matchedReplaces = findMatchingReplaces(loaded.scripts(), history);
+                int currentVersion;
                 if (matchedReplaces != null) {
-                    MigrationLoader.DiscoveredMigration v1 = loaded.scripts().getFirst();
-                    connection.setAutoCommit(false);
-                    try {
-                        SchemaHistoryRepository.truncateHistory(connection, config.schema(), PgwayConfig.HISTORY_TABLE);
-                        AppliedMigration compactedRow = SchemaHistoryRepository.insertHistoryRow(
-                            connection,
-                            config.schema(),
-                            PgwayConfig.HISTORY_TABLE,
-                            v1.version(),
-                            v1.scriptName(),
-                            v1.checksum(),
-                            0,
-                            true
-                        );
-                        connection.commit();
-                        history = List.of(compactedRow);
-                        compactedFromVersion = matchedReplaces.throughVersion();
-                    } catch (SQLException e) {
-                        rollbackQuietly(connection, e);
-                        throw e;
-                    } finally {
-                        connection.setAutoCommit(true);
+                    // The verified replacement counts as V1. All later scripts belong to the new chain.
+                    currentVersion = 1;
+                } else {
+                    List<ValidationIssue> issues = validateAgainstHistory(loaded.scripts(), history);
+                    if (!issues.isEmpty()) {
+                        throw new PgwayValidationException(issues);
                     }
+                    currentVersion = history.isEmpty() ? 0 : history.getLast().version();
                 }
 
-                List<ValidationIssue> issues = validateAgainstHistory(loaded.scripts(), history);
-                if (!issues.isEmpty()) {
-                    throw new PgwayValidationException(issues);
-                }
-
-                HistoryIndex index = indexHistory(history);
                 List<MigrationScript> pending = new ArrayList<>();
                 List<ValidationIssue> parseIssues = new ArrayList<>();
                 int skipped = 0;
 
-                // Parse and validate ALL pending migrations before executing the first one.
+                // Parse every pending migration before rewriting history or executing SQL.
                 for (MigrationLoader.DiscoveredMigration discovered : loaded.scripts()) {
-                    if (index.appliedByVersion().containsKey(discovered.version())) {
+                    if (discovered.version() <= currentVersion) {
                         skipped++;
                         continue;
                     }
@@ -224,8 +200,32 @@ public final class Pgway {
                     throw new PgwayValidationException(parseIssues);
                 }
 
+                if (matchedReplaces != null) {
+                    MigrationLoader.DiscoveredMigration v1 = loaded.scripts().getFirst();
+                    connection.setAutoCommit(false);
+                    try {
+                        SchemaHistoryRepository.truncateHistory(connection, config.schema(), PgwayConfig.HISTORY_TABLE);
+                        SchemaHistoryRepository.insertHistoryRow(
+                            connection,
+                            config.schema(),
+                            PgwayConfig.HISTORY_TABLE,
+                            v1.version(),
+                            v1.scriptName(),
+                            v1.checksum(),
+                            0,
+                            true
+                        );
+                        connection.commit();
+                        compactedFromVersion = matchedReplaces.throughVersion();
+                    } catch (SQLException e) {
+                        rollbackQuietly(connection, e);
+                        throw e;
+                    } finally {
+                        connection.setAutoCommit(true);
+                    }
+                }
+
                 List<AppliedMigration> newlyApplied = new ArrayList<>(pending.size());
-                int currentVersion = index.highestVersion();
 
                 for (MigrationScript script : pending) {
                     session.markSettingsDirty();
@@ -705,10 +705,6 @@ public final class Pgway {
                 && history.getFirst().checksum().equals(v1.checksum())) {
             return null;
         }
-        // Quick scan before full parse: only parse V1 if it actually contains a pgway directive header.
-        if (!v1.normalizedSql().contains("pgway:")) {
-            return null;
-        }
         MigrationScript parsedV1;
         try {
             parsedV1 = v1.parse();
@@ -735,25 +731,17 @@ public final class Pgway {
         return actualChain.equals(replaces.chainChecksum()) ? replaces : null;
     }
 
-    private record HistoryIndex(Map<Integer, AppliedMigration> appliedByVersion, int highestVersion) {}
-
-    private static HistoryIndex indexHistory(List<AppliedMigration> history) {
-        Map<Integer, AppliedMigration> appliedByVersion = new HashMap<>(history.size() * 2);
-        int highest = 0;
-        for (AppliedMigration row : history) {
-            if (row.success()) {
-                appliedByVersion.put(row.version(), row);
-                if (row.version() > highest) {
-                    highest = row.version();
-                }
-            }
+    // Both lists are ordered by version. Only an exact match can skip the locked validation.
+    private static boolean historyMatches(
+            List<MigrationLoader.DiscoveredMigration> scripts,
+            List<AppliedMigration> history) {
+        if (scripts.size() != history.size()) {
+            return false;
         }
-        return new HistoryIndex(appliedByVersion, highest);
-    }
-
-    private static boolean hasNoPending(List<MigrationLoader.DiscoveredMigration> scripts, HistoryIndex index) {
-        for (MigrationLoader.DiscoveredMigration script : scripts) {
-            if (!index.appliedByVersion().containsKey(script.version())) {
+        for (int i = 0; i < scripts.size(); i++) {
+            AppliedMigration row = history.get(i);
+            MigrationLoader.DiscoveredMigration script = scripts.get(i);
+            if (!row.success() || row.version() != script.version() || !row.checksum().equals(script.checksum())) {
                 return false;
             }
         }
