@@ -93,7 +93,11 @@ class PgwayPluginTest {
     @Test
     void enforcesSchemaLintRulesViaExtensionAndInvalidatesOnOptionChange(@TempDir Path project) throws Exception {
         Files.writeString(project.resolve("settings.gradle.kts"), "rootProject.name = \"lint-sample\"\n");
-        Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
+        // Re-read the rewritten build script even if file system events arrive after the next TestKit build starts.
+        Files.writeString(project.resolve("gradle.properties"), """
+            org.gradle.configuration-cache=true
+            org.gradle.vfs.watch=false
+            """);
         Files.writeString(project.resolve("build.gradle.kts"), """
             plugins {
                 java
