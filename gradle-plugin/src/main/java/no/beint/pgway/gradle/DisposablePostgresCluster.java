@@ -28,15 +28,28 @@ final class DisposablePostgresCluster implements AutoCloseable {
     private final Path directory;
     private final Path binDir;
     private final String password;
+    private final Thread shutdownHook;
+    private boolean shutdownHookRegistered;
     private int port;
     private boolean started;
     private boolean closed;
+    private int nextDatabaseId = 1;
+    private boolean defaultDatabaseClaimed;
 
     DisposablePostgresCluster(String configuredBin) throws IOException, InterruptedException {
         this.binDir = discoverPostgresBin(configuredBin);
         this.directory = Files.createTempDirectory("pgway-verify-pg-");
         this.password = UUID.randomUUID().toString();
+        this.shutdownHook = new Thread(() -> {
+            try {
+                close();
+            } catch (IOException _) {
+                // Best-effort cleanup during JVM shutdown.
+            }
+        }, "pgway-verify-pg-cleanup");
         try {
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+            shutdownHookRegistered = true;
             String version = run(Duration.ofSeconds(10), "postgres", "--version");
             if (!version.matches("(?s).*PostgreSQL\\) (19|[2-9][0-9])\\..*")) {
                 throw new IOException("Pgway requires PostgreSQL 19+ binaries for build verification, found: " + version.strip());
@@ -149,10 +162,32 @@ final class DisposablePostgresCluster implements AutoCloseable {
         };
     }
 
-    void createDatabase(String database) throws SQLException {
+    synchronized void createDatabase(String database) throws SQLException {
+        if (closed) {
+            throw new IllegalStateException("Disposable PostgreSQL cluster is closed");
+        }
         try (Connection c = dataSource("postgres").getConnection(); var s = c.createStatement()) {
             s.execute("CREATE DATABASE \"" + database.replace("\"", "\"\"") + "\"");
         }
+    }
+
+    /**
+     * Returns the name of a fresh, empty database on this cluster. The first caller receives the
+     * freshly initialized {@code postgres} database with zero creation overhead; subsequent callers
+     * get newly created isolated databases (serialized because PostgreSQL locks {@code template1}
+     * during {@code CREATE DATABASE}).
+     */
+    synchronized String allocateFreshDatabase() throws SQLException {
+        if (closed) {
+            throw new IllegalStateException("Disposable PostgreSQL cluster is closed");
+        }
+        if (!defaultDatabaseClaimed) {
+            defaultDatabaseClaimed = true;
+            return "postgres";
+        }
+        String database = "pgway_verify_" + (++nextDatabaseId);
+        createDatabase(database);
+        return database;
     }
 
     private Path dataDir() {
@@ -176,7 +211,7 @@ final class DisposablePostgresCluster implements AutoCloseable {
                     "-o",
                     "-h 127.0.0.1 -p " + port
                         + " -c unix_socket_directories=''"
-                        + " -c max_connections=20"
+                        + " -c max_connections=100"
                         + " -c shared_buffers=16MB"
                         + " -c fsync=off"
                         + " -c full_page_writes=off"
@@ -228,7 +263,7 @@ final class DisposablePostgresCluster implements AutoCloseable {
         return output;
     }
 
-    private static Path discoverPostgresBin(String configuredBin) throws IOException {
+    static Path discoverPostgresBin(String configuredBin) throws IOException {
         if (configuredBin != null && !configuredBin.isBlank()) {
             Path p = Path.of(configuredBin);
             if (Files.isExecutable(p.resolve("postgres"))) {
@@ -295,6 +330,14 @@ final class DisposablePostgresCluster implements AutoCloseable {
                 }
             } finally {
                 closed = true;
+                if (shutdownHookRegistered && Thread.currentThread() != shutdownHook) {
+                    shutdownHookRegistered = false;
+                    try {
+                        Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                    } catch (IllegalStateException _) {
+                        // JVM is already shutting down
+                    }
+                }
             }
         }
         if (primaryFailure != null) {

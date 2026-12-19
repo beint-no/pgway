@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
+import javax.sql.DataSource;
 import no.beint.pgway.FilesystemMigrationSource;
 import no.beint.pgway.MigrationResult;
 import no.beint.pgway.MigrationSource;
@@ -21,6 +22,7 @@ import org.gradle.api.provider.Property;
 import org.gradle.api.provider.SetProperty;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputDirectory;
+import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.Optional;
 import org.gradle.api.tasks.OutputFile;
 import org.gradle.api.tasks.PathSensitive;
@@ -65,6 +67,9 @@ public abstract class VerifyPgwayMigrationsTask extends DefaultTask {
     @OutputFile
     public abstract RegularFileProperty getReceiptFile();
 
+    @Internal
+    public abstract Property<PgwayPostgresClusterService> getPostgresClusterService();
+
     @TaskAction
     public void verify() {
         Path migrationsPath = getMigrationsDir().get().getAsFile().toPath();
@@ -93,57 +98,75 @@ public abstract class VerifyPgwayMigrationsTask extends DefaultTask {
         }
 
         // 2. Full replay against a disposable PostgreSQL 19+ database + schema lint + idempotency check
-        try (var cluster = new DisposablePostgresCluster(getPostgresBin().getOrNull())) {
-            Pgway pgway = Pgway.configure()
-                .dataSource(cluster.dataSource())
-                .schema(schema)
-                .source(cachedSource)
-                .create();
-
-            MigrationResult first = pgway.migrate();
-            if (first.appliedCount() == 0) {
-                throw new GradleException(
-                    "No SQL migrations found in " + migrationsPath.toAbsolutePath()
-                        + " (remove the no.beint.pgway plugin from modules that do not own migrations)"
-                );
-            }
-            pgway.validateOrThrow();
-
-            // 3. Build-time schema lint against live PG 19 catalog + migration SQL
-            try (Connection conn = cluster.dataSource().getConnection()) {
-                List<SchemaLinter.LintViolation> violations = SchemaLinter.lint(conn, schema, snapshot, lintConfig);
-                if (!violations.isEmpty()) {
-                    throw new GradleException(SchemaLinter.formatReport(violations));
+        try {
+            PgwayPostgresClusterService clusterService = getPostgresClusterService().getOrNull();
+            if (clusterService != null) {
+                DataSource dataSource = clusterService.allocateFreshDatabase(getPostgresBin().getOrNull());
+                verifyAgainstDatabase(dataSource, migrationsPath, schema, snapshot, cachedSource, lintConfig);
+            } else {
+                try (var cluster = new DisposablePostgresCluster(getPostgresBin().getOrNull())) {
+                    verifyAgainstDatabase(cluster.dataSource(), migrationsPath, schema, snapshot, cachedSource, lintConfig);
                 }
             }
-
-            MigrationResult second = pgway.migrate();
-            if (second.appliedCount() != 0) {
-                throw new GradleException(
-                    "Expected 0 pending migrations on idempotency re-run, but applied " + second.appliedCount()
-                );
-            }
-
-            Path receipt = getReceiptFile().get().getAsFile().toPath();
-            Files.createDirectories(receipt.getParent());
-            Files.writeString(
-                receipt,
-                "schema=" + schema + "\n"
-                    + "migrations=" + first.appliedCount() + "\n"
-                    + "version=V" + first.currentVersion() + "\n"
-                    + "v1.checksum=" + first.applied().getFirst().checksum() + "\n"
-            );
-            getLogger().lifecycle(
-                "Pgway verified {} migration(s) for schema '{}' against PostgreSQL 19+ ({} ms)",
-                first.appliedCount(),
-                schema,
-                first.totalDuration().toMillis()
-            );
         } catch (IOException | SQLException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
             throw new GradleException("Pgway build-time verification failed: " + e.getMessage(), e);
         }
+    }
+
+    private void verifyAgainstDatabase(
+            DataSource dataSource,
+            Path migrationsPath,
+            String schema,
+            List<RawMigrationResource> snapshot,
+            MigrationSource cachedSource,
+            SchemaLinter.LintConfig lintConfig) throws IOException, SQLException {
+        Pgway pgway = Pgway.configure()
+            .dataSource(dataSource)
+            .schema(schema)
+            .source(cachedSource)
+            .create();
+
+        MigrationResult first = pgway.migrate();
+        if (first.appliedCount() == 0) {
+            throw new GradleException(
+                "No SQL migrations found in " + migrationsPath.toAbsolutePath()
+                    + " (remove the no.beint.pgway plugin from modules that do not own migrations)"
+            );
+        }
+        pgway.validateOrThrow();
+
+        // 3. Build-time schema lint against live PG 19 catalog + migration SQL
+        try (Connection conn = dataSource.getConnection()) {
+            List<SchemaLinter.LintViolation> violations = SchemaLinter.lint(conn, schema, snapshot, lintConfig);
+            if (!violations.isEmpty()) {
+                throw new GradleException(SchemaLinter.formatReport(violations));
+            }
+        }
+
+        MigrationResult second = pgway.migrate();
+        if (second.appliedCount() != 0) {
+            throw new GradleException(
+                "Expected 0 pending migrations on idempotency re-run, but applied " + second.appliedCount()
+            );
+        }
+
+        Path receipt = getReceiptFile().get().getAsFile().toPath();
+        Files.createDirectories(receipt.getParent());
+        Files.writeString(
+            receipt,
+            "schema=" + schema + "\n"
+                + "migrations=" + first.appliedCount() + "\n"
+                + "version=V" + first.currentVersion() + "\n"
+                + "v1.checksum=" + first.applied().getFirst().checksum() + "\n"
+        );
+        getLogger().lifecycle(
+            "Pgway verified {} migration(s) for schema '{}' against PostgreSQL 19+ ({} ms)",
+            first.appliedCount(),
+            schema,
+            first.totalDuration().toMillis()
+        );
     }
 }
