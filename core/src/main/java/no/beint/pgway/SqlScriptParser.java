@@ -87,8 +87,16 @@ public final class SqlScriptParser {
                 while (i < len && normalizedSql.charAt(i) != '\n') {
                     i++;
                 }
-                String commentText = normalizedSql.substring(contentStart, i).trim();
-                if (isPgwayDirective(commentText)) {
+                int trimStart = contentStart;
+                while (trimStart < i && normalizedSql.charAt(trimStart) <= ' ') {
+                    trimStart++;
+                }
+                if (i - trimStart >= 6 && normalizedSql.regionMatches(true, trimStart, "pgway:", 0, 6)) {
+                    int trimEnd = i;
+                    while (trimEnd > trimStart && normalizedSql.charAt(trimEnd - 1) <= ' ') {
+                        trimEnd--;
+                    }
+                    String commentText = normalizedSql.substring(trimStart, trimEnd);
                     if (seenAnySql) {
                         throw new PgwaySqlParseException(
                             scriptName,
@@ -444,11 +452,6 @@ public final class SqlScriptParser {
                     + "if you need non-transactional execution, add '-- pgway: transaction=false' at the top of the file."
             );
         }
-    }
-
-    private static boolean isPgwayDirective(String trimmedComment) {
-        return trimmedComment.length() >= 6
-            && trimmedComment.regionMatches(true, 0, "pgway:", 0, 6);
     }
 
     static ReplacesHistory parseReplaces(String scriptName, int line, String raw) {

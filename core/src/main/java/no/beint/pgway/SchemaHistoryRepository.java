@@ -80,6 +80,7 @@ final class SchemaHistoryRepository {
             FROM cfg
             """;
         connection.setAutoCommit(false);
+        Throwable primaryError = null;
         try {
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 ps.setString(1, PgIdentifiers.formatPgDuration(lockTimeout));
@@ -101,6 +102,7 @@ final class SchemaHistoryRepository {
                 }
             }
         } catch (PgwayUnsupportedDatabaseException e) {
+            primaryError = e;
             try {
                 connection.rollback();
             } catch (SQLException suppressed) {
@@ -114,16 +116,27 @@ final class SchemaHistoryRepository {
                 e.addSuppressed(suppressed);
             }
             if (SQLSTATE_LOCK_NOT_AVAILABLE.equals(e.getSQLState())) {
-                throw new PgwayLockException(
+                PgwayLockException lockEx = new PgwayLockException(
                     lockKey,
                     lockTimeout,
                     "Timed out after " + lockTimeout + " waiting for Pgway advisory lock (" + lockKey + ")",
                     e
                 );
+                primaryError = lockEx;
+                throw lockEx;
+            }
+            primaryError = e;
+            throw e;
+        } catch (RuntimeException | Error e) {
+            primaryError = e;
+            try {
+                connection.rollback();
+            } catch (SQLException suppressed) {
+                e.addSuppressed(suppressed);
             }
             throw e;
         } finally {
-            connection.setAutoCommit(true);
+            restoreAutoCommit(connection, primaryError);
         }
     }
 
@@ -228,6 +241,18 @@ final class SchemaHistoryRepository {
             ps.setString(3, settings.statementTimeout());
             try (ResultSet rs = ps.executeQuery()) {
                 rs.next();
+            }
+        }
+    }
+
+    static void restoreAutoCommit(Connection connection, Throwable primaryError) throws SQLException {
+        try {
+            connection.setAutoCommit(true);
+        } catch (SQLException acEx) {
+            if (primaryError != null) {
+                primaryError.addSuppressed(acEx);
+            } else {
+                throw acEx;
             }
         }
     }

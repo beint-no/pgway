@@ -1,6 +1,5 @@
 package no.beint.pgway.spring;
 
-import java.util.stream.StreamSupport;
 import javax.sql.DataSource;
 import no.beint.pgway.Pgway;
 import org.springframework.boot.jdbc.SchemaManagement;
@@ -16,11 +15,14 @@ public final class PgwaySchemaManagementProvider implements SchemaManagementProv
 
     @Override
     public SchemaManagement getSchemaManagement(DataSource dataSource) {
-        return StreamSupport.stream(pgwayInstances.spliterator(), false)
-            .map(p -> p.config().dataSource())
-            .filter(dataSource::equals)
-            .findFirst()
-            .map(ignored -> SchemaManagement.MANAGED)
-            .orElse(SchemaManagement.UNMANAGED);
+        if (dataSource == null) {
+            return SchemaManagement.UNMANAGED;
+        }
+        for (Pgway pgway : pgwayInstances) {
+            if (dataSource.equals(pgway.config().dataSource())) {
+                return SchemaManagement.MANAGED;
+            }
+        }
+        return SchemaManagement.UNMANAGED;
     }
 }

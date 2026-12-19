@@ -3,7 +3,6 @@ package no.beint.pgway.spring;
 import java.util.Collections;
 import java.util.Set;
 import org.springframework.boot.sql.init.dependency.AbstractBeansOfTypeDatabaseInitializerDetector;
-import org.springframework.boot.sql.init.dependency.DatabaseInitializerDetector;
 
 /**
  * Registers {@link PgwayMigrationInitializer} as a Spring Boot database initializer so JPA, JDBC,

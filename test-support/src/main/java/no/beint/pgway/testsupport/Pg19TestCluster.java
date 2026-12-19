@@ -3,6 +3,7 @@ package no.beint.pgway.testsupport;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -15,6 +16,7 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.postgresql.Driver;
 
 /**
@@ -185,14 +187,25 @@ public final class Pg19TestCluster implements AutoCloseable {
         cmd[0] = executable;
         System.arraycopy(args, 0, cmd, 1, args.length);
         Process process = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        String output;
-        try (var stream = process.getInputStream()) {
-            output = new String(stream.readAllBytes());
-        }
-        if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+
+        // Drain stdout/stderr on a virtual thread so waitFor(timeout) enforces a real deadline even if a process hangs.
+        AtomicReference<String> outputRef = new AtomicReference<>("");
+        Thread drainer = Thread.ofVirtual().start(() -> {
+            try (var stream = process.getInputStream()) {
+                outputRef.set(new String(stream.readAllBytes(), StandardCharsets.UTF_8));
+            } catch (IOException _) {
+                // Stream closed on forcible destroy
+            }
+        });
+
+        boolean finished = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        if (!finished) {
             process.destroyForcibly();
-            throw new IOException("Timed out running " + executable + ": " + output);
+            drainer.join(Duration.ofSeconds(2));
+            throw new IOException("Timed out running " + executable + ": " + outputRef.get());
         }
+        drainer.join();
+        String output = outputRef.get();
         if (process.exitValue() != 0) {
             throw new IOException("Command failed (" + process.exitValue() + "): " + executable + "\n" + output);
         }
@@ -229,29 +242,48 @@ public final class Pg19TestCluster implements AutoCloseable {
         if (closed) {
             return;
         }
-        if (started || Files.exists(dataDir().resolve("postmaster.pid"))) {
-            try {
-                run(Duration.ofSeconds(30), "pg_ctl", "-D", dataDir().toString(), "-m", "immediate", "-w", "stop");
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted stopping PostgreSQL 19 test cluster", e);
+        IOException primaryFailure = null;
+        try {
+            if (started || Files.exists(dataDir().resolve("postmaster.pid"))) {
+                try {
+                    run(Duration.ofSeconds(30), "pg_ctl", "-D", dataDir().toString(), "-m", "immediate", "-w", "stop");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    primaryFailure = new IOException("Interrupted stopping PostgreSQL 19 test cluster", e);
+                } catch (IOException e) {
+                    primaryFailure = e;
+                } finally {
+                    started = false;
+                }
             }
-            started = false;
-        }
-        if (Files.exists(directory)) {
-            try (var paths = Files.walk(directory)) {
-                for (Path p : paths.sorted(Comparator.reverseOrder()).toList()) {
-                    Files.deleteIfExists(p);
+        } finally {
+            try {
+                if (Files.exists(directory)) {
+                    try (var paths = Files.walk(directory)) {
+                        for (Path p : paths.sorted(Comparator.reverseOrder()).toList()) {
+                            Files.deleteIfExists(p);
+                        }
+                    }
+                }
+            } catch (IOException deleteFailure) {
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(deleteFailure);
+                } else {
+                    primaryFailure = deleteFailure;
+                }
+            } finally {
+                closed = true;
+                if (Thread.currentThread() != shutdownHook) {
+                    try {
+                        Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                    } catch (IllegalStateException ignored) {
+                        // JVM shutting down
+                    }
                 }
             }
         }
-        closed = true;
-        if (Thread.currentThread() != shutdownHook) {
-            try {
-                Runtime.getRuntime().removeShutdownHook(shutdownHook);
-            } catch (IllegalStateException ignored) {
-                // JVM shutting down
-            }
+        if (primaryFailure != null) {
+            throw primaryFailure;
         }
     }
 }

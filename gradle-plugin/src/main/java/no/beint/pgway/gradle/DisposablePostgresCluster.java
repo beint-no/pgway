@@ -23,6 +23,8 @@ import org.postgresql.Driver;
 
 /** Disposable, loopback-only PostgreSQL 19+ cluster for build-time migration verification. */
 final class DisposablePostgresCluster implements AutoCloseable {
+    private static final Driver DRIVER = new Driver();
+
     private final Path directory;
     private final Path binDir;
     private final String password;
@@ -68,10 +70,6 @@ final class DisposablePostgresCluster implements AutoCloseable {
         }
     }
 
-    String url() {
-        return url("postgres");
-    }
-
     String url(String database) {
         return "jdbc:postgresql://127.0.0.1:" + port + "/" + database;
     }
@@ -89,7 +87,6 @@ final class DisposablePostgresCluster implements AutoCloseable {
     }
 
     DataSource dataSource(String database) {
-        Driver driver = new Driver();
         String jdbcUrl = url(database);
         return new DataSource() {
             private PrintWriter logWriter;
@@ -105,7 +102,7 @@ final class DisposablePostgresCluster implements AutoCloseable {
                 Properties props = new Properties();
                 props.setProperty("user", username);
                 props.setProperty("password", pwd);
-                Connection conn = driver.connect(jdbcUrl, props);
+                Connection conn = DRIVER.connect(jdbcUrl, props);
                 if (conn == null) {
                     throw new SQLException("PostgreSQL driver rejected URL: " + jdbcUrl);
                 }
@@ -267,22 +264,41 @@ final class DisposablePostgresCluster implements AutoCloseable {
         if (closed) {
             return;
         }
-        if (started || Files.exists(dataDir().resolve("postmaster.pid"))) {
-            try {
-                run(Duration.ofSeconds(30), "pg_ctl", "-D", dataDir().toString(), "-m", "immediate", "-w", "stop");
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted stopping disposable PostgreSQL cluster", e);
-            }
-            started = false;
-        }
-        if (Files.exists(directory)) {
-            try (var paths = Files.walk(directory)) {
-                for (Path p : paths.sorted(Comparator.reverseOrder()).toList()) {
-                    Files.deleteIfExists(p);
+        IOException primaryFailure = null;
+        try {
+            if (started || Files.exists(dataDir().resolve("postmaster.pid"))) {
+                try {
+                    run(Duration.ofSeconds(30), "pg_ctl", "-D", dataDir().toString(), "-m", "immediate", "-w", "stop");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    primaryFailure = new IOException("Interrupted stopping disposable PostgreSQL cluster", e);
+                } catch (IOException e) {
+                    primaryFailure = e;
+                } finally {
+                    started = false;
                 }
             }
+        } finally {
+            try {
+                if (Files.exists(directory)) {
+                    try (var paths = Files.walk(directory)) {
+                        for (Path p : paths.sorted(Comparator.reverseOrder()).toList()) {
+                            Files.deleteIfExists(p);
+                        }
+                    }
+                }
+            } catch (IOException deleteFailure) {
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(deleteFailure);
+                } else {
+                    primaryFailure = deleteFailure;
+                }
+            } finally {
+                closed = true;
+            }
         }
-        closed = true;
+        if (primaryFailure != null) {
+            throw primaryFailure;
+        }
     }
 }

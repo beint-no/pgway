@@ -67,6 +67,7 @@ class PgwaySpringBootIntegrationTest {
 
             PgwaySchemaManagementProvider provider = ctx.getBean(PgwaySchemaManagementProvider.class);
             assertEquals(SchemaManagement.MANAGED, provider.getSchemaManagement(ctx.getBean(DataSource.class)));
+            assertEquals(SchemaManagement.UNMANAGED, provider.getSchemaManagement(null));
         });
     }
 
@@ -147,6 +148,22 @@ class PgwaySpringBootIntegrationTest {
             assertEquals(2, loaded.size());
             assertEquals("V1__from_spring_jar.sql", loaded.get(0).name());
             assertEquals("sub/V2__sub.sql", loaded.get(1).name());
+        }
+    }
+
+    @Test
+    void springResourceMigrationSourcePreservesPlusSignsAndDecodesSpacesInPaths(@TempDir Path tempDir)
+            throws Exception {
+        Path root = tempDir.resolve("dir with spaces+plus");
+        Path migDir = Files.createDirectories(root.resolve("db/migration/v1+extra"));
+        Files.writeString(migDir.resolve("V1__init+seed.sql"), "SELECT 1;");
+
+        try (URLClassLoader cl = new URLClassLoader(new URL[] {root.toUri().toURL()}, null)) {
+            var resolver = new PathMatchingResourcePatternResolver(cl);
+            var source = new SpringResourceMigrationSource(resolver);
+            var loaded = source.load();
+            assertEquals(1, loaded.size());
+            assertEquals("v1+extra/V1__init+seed.sql", loaded.getFirst().name());
         }
     }
 

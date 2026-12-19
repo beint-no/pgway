@@ -5,7 +5,7 @@ import java.io.InputStream;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,7 +39,7 @@ public final class SpringResourceMigrationSource implements MigrationSource {
             // Fallback for JAR archives packaged without explicit directory entries
             found = resolver.getResources(FALLBACK_PATTERN);
         }
-        Map<String, RawMigrationResource> byName = new LinkedHashMap<>();
+        Map<String, RawMigrationResource> byName = HashMap.newHashMap(found.length);
 
         for (Resource resource : found) {
             if (!resource.exists() || !resource.isReadable()) {
@@ -50,14 +50,14 @@ public final class SpringResourceMigrationSource implements MigrationSource {
                 continue;
             }
             String relativeName = extractRelativeName(resource, filename);
-            if (relativeName == null) {
+            if (relativeName == null || byName.containsKey(relativeName)) {
                 continue;
             }
             byte[] bytes;
             try (InputStream in = resource.getInputStream()) {
                 bytes = in.readAllBytes();
             }
-            byName.putIfAbsent(
+            byName.put(
                 relativeName,
                 new RawMigrationResource(relativeName, resource.getDescription(), bytes)
             );
@@ -70,7 +70,9 @@ public final class SpringResourceMigrationSource implements MigrationSource {
 
     private static String extractRelativeName(Resource resource, String fallbackFilename) {
         try {
-            String url = URLDecoder.decode(resource.getURL().toString(), StandardCharsets.UTF_8);
+            // Preserve literal '+' characters in file/JAR paths (URLDecoder treats '+' as form-encoded space).
+            String rawUrl = resource.getURL().toString();
+            String url = URLDecoder.decode(rawUrl.replace("+", "%2B"), StandardCharsets.UTF_8);
             int jarIdx = url.indexOf(JAR_ROOT_MARKER);
             if (jarIdx >= 0) {
                 String candidate = url.substring(jarIdx + JAR_ROOT_MARKER.length());
