@@ -200,4 +200,71 @@ class PgwayPluginTest {
             .buildAndFail();
         assertTrue(invalidated.getOutput().contains("[non-composite-tenant-fk]"), invalidated.getOutput());
     }
+
+    @Test
+    void verifiesMultiModuleMigrationsSharingClusterWithConfigurationCache(@TempDir Path root) throws Exception {
+        Files.writeString(root.resolve("settings.gradle.kts"), """
+            rootProject.name = "multi-sample"
+            include("module-a", "module-b")
+            """);
+        Files.writeString(root.resolve("gradle.properties"), """
+            org.gradle.configuration-cache=true
+            org.gradle.parallel=true
+            org.gradle.vfs.watch=false
+            """);
+
+        for (String module : new String[] {"module-a", "module-b"}) {
+            Path dir = Files.createDirectories(root.resolve(module));
+            Files.writeString(dir.resolve("build.gradle.kts"), """
+                plugins {
+                    java
+                    id("no.beint.pgway")
+                }
+                """);
+            Path migrations = Files.createDirectories(dir.resolve("src/main/resources/db/migration"));
+            // Both modules intentionally use the same default schema ('public') and identical table name ('accounts')
+            // to prove full database isolation on the shared BuildService cluster.
+            Files.writeString(migrations.resolve("V1__init.sql"), """
+                CREATE TABLE accounts (
+                    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    %s text NOT NULL
+                );
+                """.formatted(module.equals("module-a") ? "email" : "handle"));
+        }
+
+        var first = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("check", "--max-workers=2", "--console=plain")
+            .build();
+        assertTrue(first.getOutput().contains("BUILD SUCCESSFUL"), first.getOutput());
+        assertTrue(first.getOutput().contains(":module-a:verifyPgwayMigrations"), first.getOutput());
+        assertTrue(first.getOutput().contains(":module-b:verifyPgwayMigrations"), first.getOutput());
+
+        var second = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("check", "--max-workers=2", "--console=plain")
+            .build();
+        assertTrue(second.getOutput().contains("Reusing configuration cache"), second.getOutput());
+        assertTrue(second.getOutput().contains(":module-a:verifyPgwayMigrations UP-TO-DATE"), second.getOutput());
+        assertTrue(second.getOutput().contains(":module-b:verifyPgwayMigrations UP-TO-DATE"), second.getOutput());
+
+        // Mutate only module-b; module-a remains UP-TO-DATE while configuration cache is still reused.
+        Files.writeString(root.resolve("module-b/src/main/resources/db/migration/V1__init.sql"), """
+            CREATE TABLE accounts (
+                id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                handle text NOT NULL,
+                bio text
+            );
+            """);
+        var third = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("check", "--max-workers=2", "--console=plain")
+            .build();
+        assertTrue(third.getOutput().contains("Reusing configuration cache"), third.getOutput());
+        assertTrue(third.getOutput().contains(":module-a:verifyPgwayMigrations UP-TO-DATE"), third.getOutput());
+        assertTrue(third.getOutput().contains("Pgway verified 1 migration(s) for schema 'public'"), third.getOutput());
+    }
 }

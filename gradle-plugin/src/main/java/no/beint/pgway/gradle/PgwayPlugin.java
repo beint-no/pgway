@@ -4,6 +4,7 @@ import java.util.Set;
 import no.beint.pgway.PgwayConfig;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.TaskProvider;
 
 /**
@@ -20,6 +21,11 @@ public final class PgwayPlugin implements Plugin<Project> {
         extension.getAllowedCrossTenantForeignKeys().convention(Set.of());
         extension.getForbidExplicitNames().convention(false);
 
+        Provider<PgwayPostgresClusterService> clusterService = project.getGradle().getSharedServices().registerIfAbsent(
+            PgwayPostgresClusterService.SERVICE_NAME,
+            PgwayPostgresClusterService.class
+        );
+
         TaskProvider<VerifyPgwayMigrationsTask> verifyTask = project.getTasks().register(
             "verifyPgwayMigrations",
             VerifyPgwayMigrationsTask.class,
@@ -35,6 +41,8 @@ public final class PgwayPlugin implements Plugin<Project> {
                 task.getAllowedCrossTenantForeignKeys().set(extension.getAllowedCrossTenantForeignKeys());
                 task.getForbidExplicitNames().set(extension.getForbidExplicitNames());
                 task.getReceiptFile().set(project.getLayout().getBuildDirectory().file("pgway/verified.txt"));
+                task.getPostgresClusterService().set(clusterService);
+                task.usesService(clusterService);
             }
         );
 
