@@ -69,10 +69,18 @@ public final class ClasspathMigrationSource implements MigrationSource {
                 }
             } else if ("jar".equals(protocol)) {
                 JarURLConnection connection = (JarURLConnection) url.openConnection();
-                // Do not close the shared JarFile returned by JarURLConnection when caches are enabled
-                JarFile jarFile = connection.getJarFile();
-                if (scannedJarNames.add(jarFile.getName())) {
-                    scanJar(jarFile, prefix, byName);
+                if (connection.getUseCaches()) {
+                    // Do not close the shared JarFile returned by JarURLConnection when caches are enabled
+                    JarFile jarFile = connection.getJarFile();
+                    if (scannedJarNames.add(jarFile.getName())) {
+                        scanJar(jarFile, prefix, byName);
+                    }
+                } else {
+                    try (JarFile jarFile = connection.getJarFile()) {
+                        if (scannedJarNames.add(jarFile.getName())) {
+                            scanJar(jarFile, prefix, byName);
+                        }
+                    }
                 }
             }
         }
@@ -117,11 +125,14 @@ public final class ClasspathMigrationSource implements MigrationSource {
         entries.sort(Comparator.comparing(JarEntry::getName));
         for (JarEntry entry : entries) {
             String relativeName = entry.getName().substring(prefix.length());
+            if (byName.containsKey(relativeName)) {
+                continue;
+            }
             byte[] bytes;
             try (var in = jarFile.getInputStream(entry)) {
                 bytes = in.readAllBytes();
             }
-            byName.putIfAbsent(
+            byName.put(
                 relativeName,
                 new RawMigrationResource(relativeName, "classpath:" + entry.getName(), bytes)
             );

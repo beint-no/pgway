@@ -148,7 +148,7 @@ class SqlScriptParserTest {
         assertEquals(2, parsed.statements().size());
 
         // Zero duration allowed without unit
-        var zero = SqlScriptParser.parse("V3__z.sql", "-- pgway: statement_timeout=0\nSELECT 1;");
+        var zero = SqlScriptParser.parse("V3__z.sql", "-- \tpgway: statement_timeout=0 \t\n-- pgway note without colon\nSELECT 1;");
         assertEquals(Duration.ZERO, zero.directives().statementTimeout());
 
         // Unknown directive rejected

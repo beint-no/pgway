@@ -1,6 +1,5 @@
 package no.beint.pgway.gradle;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -16,7 +15,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -118,21 +116,24 @@ final class SchemaCompactor {
         //  1. pre-table (needed by defaults, generated cols, checks, or expression indexes)
         //  2. post-table / pre-view (trigger functions, table helpers, and functions called by views)
         //  3. post-view (functions directly depending on a view/matview)
-        Set<Long> preTableFuncOids = findPreTableFunctions(conn, functionsByOid);
+        Map<Long, Set<Long>> allFunctionDeps = functionsByOid.isEmpty()
+            ? Map.of()
+            : loadFunctionDeps(conn, functionsByOid.keySet());
+        Set<Long> preTableFuncOids = findPreTableFunctions(conn, functionsByOid, allFunctionDeps);
         Set<Long> postViewFuncOids = findPostViewFunctions(conn, functionsByOid, viewsByOid.keySet(), preTableFuncOids);
         List<FunctionDef> preTableFuncs = topoSortFunctions(
             functionsByOid.values().stream().filter(f -> preTableFuncOids.contains(f.oid)).toList(),
-            conn
+            allFunctionDeps
         );
         List<FunctionDef> postTablePreViewFuncs = topoSortFunctions(
             functionsByOid.values().stream()
                 .filter(f -> !preTableFuncOids.contains(f.oid) && !postViewFuncOids.contains(f.oid))
                 .toList(),
-            conn
+            allFunctionDeps
         );
         List<FunctionDef> postViewFuncs = topoSortFunctions(
             functionsByOid.values().stream().filter(f -> postViewFuncOids.contains(f.oid)).toList(),
-            conn
+            allFunctionDeps
         );
 
         // Topologically sort tables by FK + partition-parent dependencies, deferring cyclic FKs.
@@ -212,14 +213,14 @@ final class SchemaCompactor {
         int totalIndexes = 0;
         for (TableDef table : tableOrder.ordered) {
             appendBlankLineIfNeeded(sb);
-            sb.append(renderTable(table, tablesByOid, tableOrder.deferredFkOids, primarySchema));
+            Set<String> tableTextCols = textLikeColumns(table);
+            sb.append(renderTable(table, tablesByOid, tableOrder.deferredFkOids, primarySchema, tableTextCols));
 
             // NOT VALID constraints must be added via ALTER TABLE (PostgreSQL silently drops NOT VALID inside CREATE TABLE)
-            Set<String> tableTextCols = textLikeColumns(table);
             for (ConstraintDef con : table.constraints) {
                 if (!con.validated && !tableOrder.deferredFkOids.contains(con.oid)) {
                     sb.append("ALTER TABLE ").append(qualify(table.schema, table.name, primarySchema)).append(" ADD ");
-                    if (!isDefaultConstraintName(table, con, tablesByOid)) {
+                    if (!isDefaultConstraintName(table, con)) {
                         sb.append("CONSTRAINT ").append(quoteIdent(con.name)).append(' ');
                     }
                     sb.append(renderTableConstraint(con, tablesByOid, primarySchema, tableTextCols)).append(";\n");
@@ -277,7 +278,7 @@ final class SchemaCompactor {
                 TableDef t = dfk.table;
                 ConstraintDef con = dfk.constraint;
                 sb.append("ALTER TABLE ").append(qualify(t.schema, t.name, primarySchema)).append(" ADD ");
-                if (!isDefaultConstraintName(t, con, tablesByOid)) {
+                if (!isDefaultConstraintName(t, con)) {
                     sb.append("CONSTRAINT ").append(quoteIdent(con.name)).append(' ');
                 }
                 sb.append(cleanFkDef(con, tablesByOid, primarySchema)).append(";\n");
@@ -348,7 +349,8 @@ final class SchemaCompactor {
     }
 
     private static void appendBlankLineIfNeeded(StringBuilder sb) {
-        if (!sb.isEmpty() && !sb.toString().endsWith("\n\n")) {
+        int len = sb.length();
+        if (len > 0 && !(len >= 2 && sb.charAt(len - 1) == '\n' && sb.charAt(len - 2) == '\n')) {
             sb.append('\n');
         }
     }
@@ -369,7 +371,8 @@ final class SchemaCompactor {
             TableDef table,
             Map<Long, TableDef> tablesByOid,
             Set<Long> deferredFkOids,
-            String primarySchema) {
+            String primarySchema,
+            Set<String> textLikeCols) {
         StringBuilder sb = new StringBuilder();
         sb.append("CREATE ");
         if (table.persistence == 'u') {
@@ -405,12 +408,11 @@ final class SchemaCompactor {
             }
         }
 
-        Set<String> textLikeCols = textLikeColumns(table);
         for (ConstraintDef con : table.constraints) {
             if (deferredFkOids.contains(con.oid) || !con.validated) {
                 continue;
             }
-            if (canInlineConstraint(table, con, tablesByOid, colTypeCounts, textLikeCols)) {
+            if (canInlineConstraint(table, con, colTypeCounts, textLikeCols)) {
                 inlinedByCol.computeIfAbsent(con.colNums[0], _ -> new ArrayList<>()).add(con);
             } else {
                 tableLevelConstraints.add(con);
@@ -477,7 +479,7 @@ final class SchemaCompactor {
         for (ConstraintDef con : tableLevelConstraints) {
             idx++;
             sb.append("    ");
-            if (!isDefaultConstraintName(table, con, tablesByOid)) {
+            if (!isDefaultConstraintName(table, con)) {
                 sb.append("CONSTRAINT ").append(quoteIdent(con.name)).append(' ');
             }
             sb.append(renderTableConstraint(con, tablesByOid, primarySchema, textLikeCols));
@@ -501,7 +503,6 @@ final class SchemaCompactor {
     private static boolean canInlineConstraint(
             TableDef table,
             ConstraintDef con,
-            Map<Long, TableDef> tablesByOid,
             Map<String, Integer> colTypeCounts,
             Set<String> textLikeCols) {
         if (con.colNums.length != 1) {
@@ -510,7 +511,7 @@ final class SchemaCompactor {
         if (con.deferrable || !con.validated || (con.type == 'c' && con.noInherit)) {
             return false;
         }
-        if (!isDefaultConstraintName(table, con, tablesByOid)) {
+        if (!isDefaultConstraintName(table, con)) {
             return false;
         }
         String countKey = con.colNums[0] + ":" + con.type;
@@ -590,7 +591,7 @@ final class SchemaCompactor {
         return def;
     }
 
-    private static boolean isDefaultConstraintName(TableDef table, ConstraintDef con, Map<Long, TableDef> tablesByOid) {
+    private static boolean isDefaultConstraintName(TableDef table, ConstraintDef con) {
         // Check if any OTHER constraint on the same table shares the same default base name (collision -> keep explicit name).
         String expected = expectedDefaultConstraintName(table, con);
         if (expected == null || !expected.equals(con.name)) {
@@ -603,16 +604,13 @@ final class SchemaCompactor {
             if (other.oid == con.oid) {
                 continue;
             }
-            if (other.name.equals(expected) || other.name.startsWith(expected)) {
-                String suffix = other.name.substring(expected.length());
-                if (suffix.matches("^[0-9]+$")) {
-                    // Keeping explicit name on the numbered ones is already automatic because their names end in digits;
-                    // the unnumbered first one stays safe ONLY if it's emitted first in declaration order.
-                    // For CHECK constraints, emit explicit name if another check on the same column also exists,
-                    // just to guarantee exact name stability regardless of ordering.
-                    if (con.type == 'c') {
-                        return false;
-                    }
+            if (other.name.startsWith(expected) && isAsciiDigits(other.name, expected.length())) {
+                // Keeping explicit name on the numbered ones is already automatic because their names end in digits;
+                // the unnumbered first one stays safe ONLY if it's emitted first in declaration order.
+                // For CHECK constraints, emit explicit name if another check on the same column also exists,
+                // just to guarantee exact name stability regardless of ordering.
+                if (con.type == 'c') {
+                    return false;
                 }
             }
         }
@@ -691,7 +689,14 @@ final class SchemaCompactor {
     }
 
     private static int utf8Len(String s) {
-        return s.getBytes(StandardCharsets.UTF_8).length;
+        int bytes = 0;
+        int len = s.length();
+        for (int i = 0; i < len; ) {
+            int cp = s.codePointAt(i);
+            bytes += utf8CodePointLength(cp);
+            i += Character.charCount(cp);
+        }
+        return bytes;
     }
 
     private static String truncateUtf8(String s, int maxBytes) {
@@ -700,9 +705,10 @@ final class SchemaCompactor {
         }
         int bytes = 0;
         int i = 0;
-        while (i < s.length()) {
+        int len = s.length();
+        while (i < len) {
             int cp = s.codePointAt(i);
-            int cpBytes = new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8).length;
+            int cpBytes = utf8CodePointLength(cp);
             if (bytes + cpBytes > maxBytes) {
                 break;
             }
@@ -710,6 +716,19 @@ final class SchemaCompactor {
             i += Character.charCount(cp);
         }
         return s.substring(0, i);
+    }
+
+    private static int utf8CodePointLength(int cp) {
+        if (cp <= 0x7F) {
+            return 1;
+        }
+        if (cp <= 0x7FF) {
+            return 2;
+        }
+        if (cp <= 0xFFFF) {
+            return 3;
+        }
+        return 4;
     }
 
     private static String renderIndex(
@@ -721,16 +740,17 @@ final class SchemaCompactor {
             Set<String> textLikeCols) {
         String def = idx.def;
         // Strip default USING btree
-        def = def.replaceFirst(" USING btree \\(", " (");
+        def = replaceFirstLiteral(def, " USING btree (", " (");
 
         // Strip redundant primary schema qualification on table name (ON public.foo -> ON foo)
-        String schemaPrefix = " ON " + quoteIdent(primarySchema) + ".";
-        String unquotedSchemaPrefix = " ON " + primarySchema + ".";
         if (tableSchema.equals(primarySchema)) {
-            if (def.contains(schemaPrefix)) {
-                def = def.replaceFirst(Pattern.quote(schemaPrefix), " ON ");
-            } else if (def.contains(unquotedSchemaPrefix)) {
-                def = def.replaceFirst(Pattern.quote(unquotedSchemaPrefix), " ON ");
+            String schemaPrefix = " ON " + quoteIdent(primarySchema) + ".";
+            String replaced = replaceFirstLiteral(def, schemaPrefix, " ON ");
+            if (replaced != def) {
+                def = replaced;
+            } else {
+                String unquotedSchemaPrefix = " ON " + primarySchema + ".";
+                def = replaceFirstLiteral(def, unquotedSchemaPrefix, " ON ");
             }
         }
 
@@ -764,13 +784,33 @@ final class SchemaCompactor {
 
     private static boolean hasNumberedSibling(String baseName, Set<String> names) {
         for (String n : names) {
-            if (n.length() > baseName.length() && n.startsWith(baseName)) {
-                if (n.substring(baseName.length()).matches("^[0-9]+$")) {
-                    return true;
-                }
+            if (n.length() > baseName.length() && n.startsWith(baseName) && isAsciiDigits(n, baseName.length())) {
+                return true;
             }
         }
         return false;
+    }
+
+    private static boolean isAsciiDigits(String s, int fromIndex) {
+        int len = s.length();
+        if (fromIndex >= len) {
+            return false;
+        }
+        for (int i = fromIndex; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String replaceFirstLiteral(String s, String target, String replacement) {
+        int idx = s.indexOf(target);
+        if (idx < 0) {
+            return s;
+        }
+        return s.substring(0, idx) + replacement + s.substring(idx + target.length());
     }
 
     private static String renderFunction(FunctionDef fn, String primarySchema) {
@@ -1020,6 +1060,9 @@ final class SchemaCompactor {
     }
 
     private static String stripTextColCasts(String expr, Set<String> textLikeCols) {
+        if (!expr.contains("::text")) {
+            return expr;
+        }
         // Walk outside single-quoted string literals so we never mutate string contents.
         StringBuilder sb = new StringBuilder(expr.length());
         int n = expr.length();
@@ -1066,6 +1109,9 @@ final class SchemaCompactor {
     }
 
     private static String stripTextLiteralCasts(String expr) {
+        if (!expr.contains("::text") && !expr.contains("::bpchar")) {
+            return expr;
+        }
         StringBuilder sb = new StringBuilder(expr.length());
         int n = expr.length();
         int arrayDepth = 0;
@@ -1121,6 +1167,9 @@ final class SchemaCompactor {
     }
 
     private static String stripNumericComparisonLiteralCasts(String expr) {
+        if (!expr.contains("::numeric")) {
+            return expr;
+        }
         // Only outside quotes: rewrite `>= 0::numeric` or `>= (0)::numeric` -> `>= 0`.
         StringBuilder sb = new StringBuilder(expr.length());
         int n = expr.length();
@@ -1166,9 +1215,15 @@ final class SchemaCompactor {
     }
 
     private static String rewriteAnyArrayToIn(String expr) {
+        if (!expr.contains("ARRAY[")) {
+            return expr;
+        }
         Matcher m = ANY_ARRAY_SUBEXPR.matcher(expr);
-        StringBuilder out = new StringBuilder();
-        while (m.find()) {
+        if (!m.find()) {
+            return expr;
+        }
+        StringBuilder out = new StringBuilder(expr.length());
+        do {
             String fullMatch = m.group(0);
             String lhs = m.group(1) != null ? m.group(1) : m.group(2);
             String op = m.group(3);
@@ -1192,7 +1247,7 @@ final class SchemaCompactor {
             } else {
                 m.appendReplacement(out, Matcher.quoteReplacement(fullMatch));
             }
-        }
+        } while (m.find());
         m.appendTail(out);
         return out.toString();
     }
@@ -1585,8 +1640,10 @@ final class SchemaCompactor {
         return ordered;
     }
 
-    private static Set<Long> findPreTableFunctions(Connection conn, Map<Long, FunctionDef> functionsByOid)
-            throws SQLException {
+    private static Set<Long> findPreTableFunctions(
+            Connection conn,
+            Map<Long, FunctionDef> functionsByOid,
+            Map<Long, Set<Long>> allFunctionDeps) throws SQLException {
         if (functionsByOid.isEmpty()) {
             return Set.of();
         }
@@ -1611,11 +1668,10 @@ final class SchemaCompactor {
             }
         }
         // Transitive closure over pg_proc -> pg_proc dependencies
-        Map<Long, Set<Long>> funcDeps = loadFunctionDeps(conn, functionsByOid.keySet());
         Deque<Long> queue = new ArrayDeque<>(pre);
         while (!queue.isEmpty()) {
             long cur = queue.poll();
-            for (Long dep : funcDeps.getOrDefault(cur, Set.of())) {
+            for (Long dep : allFunctionDeps.getOrDefault(cur, Set.of())) {
                 if (pre.add(dep)) {
                     queue.add(dep);
                 }
@@ -1651,22 +1707,41 @@ final class SchemaCompactor {
         return actual;
     }
 
-    private static List<FunctionDef> topoSortFunctions(List<FunctionDef> funcs, Connection conn) throws SQLException {
+    private static List<FunctionDef> topoSortFunctions(
+            List<FunctionDef> funcs,
+            Map<Long, Set<Long>> allFunctionDeps) {
         if (funcs.size() <= 1) {
             return funcs;
         }
-        Map<Long, FunctionDef> byOid = new HashMap<>();
+        Set<Long> groupOids = HashSet.newHashSet(funcs.size());
         for (FunctionDef f : funcs) {
-            byOid.put(f.oid, f);
+            groupOids.add(f.oid);
         }
-        Map<Long, Set<Long>> deps = loadFunctionDeps(conn, byOid.keySet());
+        Map<Long, Set<Long>> deps = HashMap.newHashMap(funcs.size());
+        for (FunctionDef f : funcs) {
+            Set<Long> rawDeps = allFunctionDeps.get(f.oid);
+            if (rawDeps != null && !rawDeps.isEmpty()) {
+                Set<Long> filtered = null;
+                for (Long dep : rawDeps) {
+                    if (groupOids.contains(dep)) {
+                        if (filtered == null) {
+                            filtered = new HashSet<>();
+                        }
+                        filtered.add(dep);
+                    }
+                }
+                if (filtered != null) {
+                    deps.put(f.oid, filtered);
+                }
+            }
+        }
         Comparator<FunctionDef> tieBreaker = Comparator
             .comparing((FunctionDef f) -> f.schema)
             .thenComparing(f -> f.name)
             .thenComparing(f -> f.identityArgs);
 
         List<FunctionDef> ordered = new ArrayList<>(funcs.size());
-        Set<Long> emitted = new HashSet<>();
+        Set<Long> emitted = HashSet.newHashSet(funcs.size());
         while (ordered.size() < funcs.size()) {
             FunctionDef next = funcs.stream()
                 .filter(f -> !emitted.contains(f.oid))
@@ -1914,7 +1989,6 @@ final class SchemaCompactor {
         final long oid;
         final String schema;
         final String name;
-        final char relkind;
         final char persistence;
         final String reloptions;
         final String partKey;
@@ -1930,13 +2004,12 @@ final class SchemaCompactor {
         String comment;
 
         TableDef(
-                long oid, String schema, String name, char relkind, char persistence,
+                long oid, String schema, String name, char persistence,
                 String reloptions, String partKey, boolean isPartition,
                 long partitionParentOid, String partitionParentName, String partitionBound) {
             this.oid = oid;
             this.schema = schema;
             this.name = name;
-            this.relkind = relkind;
             this.persistence = persistence;
             this.reloptions = reloptions;
             this.partKey = partKey;
@@ -1954,7 +2027,7 @@ final class SchemaCompactor {
     private static Map<Long, TableDef> loadTables(Connection conn, String primarySchema) throws SQLException {
         Map<Long, TableDef> map = new LinkedHashMap<>();
         String sql = """
-            SELECT c.oid, n.nspname, c.relname, c.relkind::text, c.relpersistence::text,
+            SELECT c.oid, n.nspname, c.relname, c.relpersistence::text,
                    coalesce(array_to_string(c.reloptions, ', '), ''),
                    coalesce(pg_catalog.pg_get_partkeydef(c.oid), ''),
                    c.relispartition,
@@ -1987,13 +2060,12 @@ final class SchemaCompactor {
                         rs.getString(2),
                         rs.getString(3),
                         rs.getString(4).charAt(0),
-                        rs.getString(5).charAt(0),
+                        rs.getString(5),
                         rs.getString(6),
-                        rs.getString(7),
-                        rs.getBoolean(8),
-                        rs.getLong(9),
-                        rs.getString(10),
-                        rs.getString(11)
+                        rs.getBoolean(7),
+                        rs.getLong(8),
+                        rs.getString(9),
+                        rs.getString(10)
                     ));
                 }
             }
@@ -2213,22 +2285,26 @@ final class SchemaCompactor {
         if (sqlArray == null) {
             return new short[0];
         }
-        Object raw = sqlArray.getArray();
-        if (raw instanceof Short[] boxed) {
-            short[] res = new short[boxed.length];
-            for (int i = 0; i < boxed.length; i++) {
-                res[i] = boxed[i];
+        try {
+            Object raw = sqlArray.getArray();
+            if (raw instanceof Short[] boxed) {
+                short[] res = new short[boxed.length];
+                for (int i = 0; i < boxed.length; i++) {
+                    res[i] = boxed[i];
+                }
+                return res;
             }
-            return res;
-        }
-        if (raw instanceof Object[] objs) {
-            short[] res = new short[objs.length];
-            for (int i = 0; i < objs.length; i++) {
-                res[i] = ((Number) objs[i]).shortValue();
+            if (raw instanceof Object[] objs) {
+                short[] res = new short[objs.length];
+                for (int i = 0; i < objs.length; i++) {
+                    res[i] = ((Number) objs[i]).shortValue();
+                }
+                return res;
             }
-            return res;
+            return new short[0];
+        } finally {
+            sqlArray.free();
         }
-        return new short[0];
     }
 
     private record IndexDef(String name, String def, List<String> simpleColNames) {}

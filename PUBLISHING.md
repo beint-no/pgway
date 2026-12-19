@@ -1,6 +1,7 @@
 # Publishing
 
-Pgway publishes `no.beint.pgway:core` and `no.beint.pgway:spring` to Maven Central and attaches a
+Pgway publishes `no.beint.pgway:core`, `no.beint.pgway:spring`, and `no.beint.pgway:gradle-plugin`
+(including the `no.beint.pgway` Gradle plugin marker) to Maven Central and attaches a
 reproducible Maven repository bundle (`pgway-<version>-maven.zip`) with SHA-256 checksum to each
 GitHub Release.
 

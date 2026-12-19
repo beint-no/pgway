@@ -3,6 +3,7 @@ package no.beint.pgway;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -22,6 +23,7 @@ import java.util.regex.Pattern;
  */
 final class MigrationLoader {
     private static final Pattern VERSIONED_PATTERN = Pattern.compile("^V([1-9][0-9]*)__(.+)\\.sql$");
+    private static final HexFormat HEX = HexFormat.of();
 
     private MigrationLoader() {}
 
@@ -70,7 +72,11 @@ final class MigrationLoader {
 
         List<DiscoveredMigration> scripts = new ArrayList<>(rawResources.size());
         List<ValidationIssue> issues = new ArrayList<>();
-        Map<Integer, String> seenVersions = new HashMap<>(rawResources.size() * 2);
+        Map<Integer, String> seenVersions = HashMap.newHashMap(rawResources.size());
+        CharsetDecoder utf8Decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        MessageDigest sha256 = newSha256();
 
         for (RawMigrationResource resource : rawResources) {
             String fullName = resource.name();
@@ -118,7 +124,8 @@ final class MigrationLoader {
             byte[] rawBytes = resource.bytes();
             String decoded;
             try {
-                decoded = decodeStrictUtf8(rawBytes);
+                utf8Decoder.reset();
+                decoded = utf8Decoder.decode(ByteBuffer.wrap(rawBytes)).toString();
             } catch (CharacterCodingException e) {
                 issues.add(new ValidationIssue(
                     ValidationErrorCode.INVALID_UTF8,
@@ -131,9 +138,10 @@ final class MigrationLoader {
 
             String normalizedSql = SqlScriptParser.normalizeSql(decoded);
             // Zero-copy fast path: hash raw UTF-8 bytes directly when no BOM or CR normalization occurred.
-            String checksum = normalizedSql == decoded
-                ? sha256Hex(rawBytes)
-                : sha256Hex(normalizedSql);
+            byte[] bytesToHash = normalizedSql == decoded
+                ? rawBytes
+                : normalizedSql.getBytes(StandardCharsets.UTF_8);
+            String checksum = HEX.formatHex(sha256.digest(bytesToHash));
 
             String previous = seenVersions.putIfAbsent(version, fullName);
             if (previous != null) {
@@ -204,19 +212,15 @@ final class MigrationLoader {
     }
 
     static String sha256Hex(byte[] bytes) {
+        return HEX.formatHex(newSha256().digest(bytes));
+    }
+
+    private static MessageDigest newSha256() {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(md.digest(bytes));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new AssertionError("SHA-256 missing from JDK", e);
         }
-    }
-
-    private static String decodeStrictUtf8(byte[] bytes) throws CharacterCodingException {
-        var decoder = StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT);
-        return decoder.decode(ByteBuffer.wrap(bytes)).toString();
     }
 
     private static String baseName(String path) {

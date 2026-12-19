@@ -372,4 +372,23 @@ class SchemaCompactorTest {
             "Default index name matching key + INCLUDE columns should be omitted:\n" + sql
         );
     }
+
+    @Test
+    void pgDefaultNameTruncatesAsciiAndMultibyteUtf8Within63Bytes() {
+        String longAscii = SchemaCompactor.pgDefaultName(
+            "very_long_table_name_for_accounting_ledger_entries",
+            "very_long_column_name_for_external_reference_id",
+            "idx"
+        );
+        assertTrue(longAscii.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 63, longAscii);
+        assertTrue(longAscii.endsWith("_idx"), longAscii);
+
+        String multibyte = SchemaCompactor.pgDefaultName(
+            "fødselsnummer_regnskap_årlig_oversikt_økt",
+            "spørsmål_åpning_æøå_beskrivelse",
+            "fkey"
+        );
+        assertTrue(multibyte.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 63, multibyte);
+        assertTrue(multibyte.endsWith("_fkey"), multibyte);
+    }
 }

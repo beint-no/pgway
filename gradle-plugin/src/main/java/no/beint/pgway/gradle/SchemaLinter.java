@@ -97,8 +97,8 @@ final class SchemaLinter {
 
         if (config.lintUnreferencedCompositeUnique() || config.tenantColumn() != null) {
             Map<Long, TableInfo> tables = loadTablesAndConstraints(conn, primarySchema);
-            List<ForeignKeyInfo> allForeignKeys = loadAllForeignKeys(conn);
             if (config.lintUnreferencedCompositeUnique()) {
+                List<ForeignKeyInfo> allForeignKeys = loadAllForeignKeys(conn);
                 violations.addAll(lintUnreferencedCompositeUnique(tables, allForeignKeys, primarySchema));
             }
             if (config.tenantColumn() != null) {
@@ -132,10 +132,8 @@ final class SchemaLinter {
     private record KeyColumn(short attnum, String expression, long opclassOid, long collationOid, short option) {}
 
     private record IndexInfo(
-            long tableOid,
             String schema,
             String tableName,
-            long indexOid,
             String indexName,
             String accessMethod,
             boolean unique,
@@ -243,7 +241,6 @@ final class SchemaLinter {
             SELECT t.oid AS table_oid,
                    n.nspname AS schema_name,
                    t.relname AS table_name,
-                   i.oid AS index_oid,
                    i.relname AS index_name,
                    am.amname AS access_method,
                    idx.indisunique,
@@ -303,24 +300,23 @@ final class SchemaLinter {
                     long tableOid = rs.getLong(1);
                     String schema = rs.getString(2);
                     String tableName = rs.getString(3);
-                    long indexOid = rs.getLong(4);
-                    String indexName = rs.getString(5);
-                    String accessMethod = rs.getString(6);
-                    boolean unique = rs.getBoolean(7);
-                    boolean primary = rs.getBoolean(8);
-                    boolean exclusion = rs.getBoolean(9);
-                    boolean nullsNotDistinct = rs.getBoolean(10);
-                    int nKeyAtts = rs.getInt(11);
-                    int nAtts = rs.getInt(12);
-                    short[] indkey = toShortArray(rs.getArray(13));
-                    long[] indclass = toLongArray(rs.getArray(14));
-                    long[] indcollation = toLongArray(rs.getArray(15));
-                    short[] indoption = toShortArray(rs.getArray(16));
-                    String predicate = rs.getString(17);
-                    String indexDef = rs.getString(18);
-                    String[] keyExprs = toStringArray(rs.getArray(19));
-                    boolean constraintBacked = rs.getBoolean(20);
-                    boolean inherited = rs.getBoolean(21);
+                    String indexName = rs.getString(4);
+                    String accessMethod = rs.getString(5);
+                    boolean unique = rs.getBoolean(6);
+                    boolean primary = rs.getBoolean(7);
+                    boolean exclusion = rs.getBoolean(8);
+                    boolean nullsNotDistinct = rs.getBoolean(9);
+                    int nKeyAtts = rs.getInt(10);
+                    int nAtts = rs.getInt(11);
+                    short[] indkey = toShortArray(rs.getArray(12));
+                    long[] indclass = toLongArray(rs.getArray(13));
+                    long[] indcollation = toLongArray(rs.getArray(14));
+                    short[] indoption = toShortArray(rs.getArray(15));
+                    String predicate = rs.getString(16);
+                    String indexDef = rs.getString(17);
+                    String[] keyExprs = toStringArray(rs.getArray(18));
+                    boolean constraintBacked = rs.getBoolean(19);
+                    boolean inherited = rs.getBoolean(20);
 
                     List<KeyColumn> keys = new ArrayList<>(nKeyAtts);
                     Set<Short> coveredAttnums = new HashSet<>();
@@ -343,10 +339,8 @@ final class SchemaLinter {
                     }
 
                     IndexInfo info = new IndexInfo(
-                        tableOid,
                         schema,
                         tableName,
-                        indexOid,
                         indexName,
                         accessMethod,
                         unique,
@@ -371,15 +365,12 @@ final class SchemaLinter {
     // ---- Rules 2 & 3: Shared table/constraint metadata ----
 
     private record ConstraintInfo(
-            long oid,
             String name,
-            char type,
             short[] colNums,
             long refTableOid,
-            short[] refColNums,
             String def) {}
 
-    private record ForeignKeyInfo(long tableOid, long refTableOid, short[] refColNums) {}
+    private record ForeignKeyInfo(long refTableOid, short[] refColNums) {}
 
     private static final class TableInfo {
         final long oid;
@@ -453,8 +444,8 @@ final class SchemaLinter {
         }
 
         String conSql = """
-            SELECT con.oid, con.conrelid, con.conname, con.contype::text,
-                   con.conkey, con.confrelid, con.confkey,
+            SELECT con.conrelid, con.conname, con.contype::text,
+                   con.conkey, con.confrelid,
                    pg_catalog.pg_get_constraintdef(con.oid, true)
             FROM pg_catalog.pg_constraint con
             WHERE con.conrelid <> 0
@@ -464,19 +455,16 @@ final class SchemaLinter {
             """;
         try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(conSql)) {
             while (rs.next()) {
-                TableInfo t = tables.get(rs.getLong(2));
+                TableInfo t = tables.get(rs.getLong(1));
                 if (t == null) {
                     continue;
                 }
-                char type = rs.getString(4).charAt(0);
+                char type = rs.getString(3).charAt(0);
                 ConstraintInfo info = new ConstraintInfo(
-                    rs.getLong(1),
-                    rs.getString(3),
-                    type,
-                    toShortArray(rs.getArray(5)),
-                    rs.getLong(6),
-                    toShortArray(rs.getArray(7)),
-                    rs.getString(8)
+                    rs.getString(2),
+                    toShortArray(rs.getArray(4)),
+                    rs.getLong(5),
+                    rs.getString(6)
                 );
                 switch (type) {
                     case 'p' -> t.primaryKey = info;
@@ -493,14 +481,14 @@ final class SchemaLinter {
     private static List<ForeignKeyInfo> loadAllForeignKeys(Connection conn) throws SQLException {
         List<ForeignKeyInfo> fks = new ArrayList<>();
         String sql = """
-            SELECT con.conrelid, con.confrelid, con.confkey
+            SELECT con.confrelid, con.confkey
             FROM pg_catalog.pg_constraint con
             WHERE con.contype = 'f'
               AND con.confrelid <> 0
             """;
         try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
             while (rs.next()) {
-                fks.add(new ForeignKeyInfo(rs.getLong(1), rs.getLong(2), toShortArray(rs.getArray(3))));
+                fks.add(new ForeignKeyInfo(rs.getLong(1), toShortArray(rs.getArray(2))));
             }
         }
         return fks;
@@ -680,8 +668,8 @@ final class SchemaLinter {
         List<LintViolation> violations = new ArrayList<>();
         for (VersionedScript vs : scripts) {
             String normalized = SqlScriptParser.normalizeSql(new String(vs.resource().bytes(), StandardCharsets.UTF_8));
-            SqlScriptParser.ParsedScript parsed = SqlScriptParser.parse(vs.resource().name(), normalized);
-            if (vs.version() == 1 && parsed.directives().replaces() != null) {
+            if (vs.version() == 1
+                    && SqlScriptParser.parse(vs.resource().name(), normalized).directives().replaces() != null) {
                 // Skip compacted V1 (may retain legacy production constraint/index names).
                 continue;
             }
@@ -1018,61 +1006,73 @@ final class SchemaLinter {
         if (sqlArray == null) {
             return new short[0];
         }
-        Object raw = sqlArray.getArray();
-        if (raw instanceof Short[] boxed) {
-            short[] res = new short[boxed.length];
-            for (int i = 0; i < boxed.length; i++) {
-                res[i] = boxed[i];
+        try {
+            Object raw = sqlArray.getArray();
+            if (raw instanceof Short[] boxed) {
+                short[] res = new short[boxed.length];
+                for (int i = 0; i < boxed.length; i++) {
+                    res[i] = boxed[i];
+                }
+                return res;
             }
-            return res;
-        }
-        if (raw instanceof Object[] objs) {
-            short[] res = new short[objs.length];
-            for (int i = 0; i < objs.length; i++) {
-                res[i] = ((Number) objs[i]).shortValue();
+            if (raw instanceof Object[] objs) {
+                short[] res = new short[objs.length];
+                for (int i = 0; i < objs.length; i++) {
+                    res[i] = ((Number) objs[i]).shortValue();
+                }
+                return res;
             }
-            return res;
+            return new short[0];
+        } finally {
+            sqlArray.free();
         }
-        return new short[0];
     }
 
     private static long[] toLongArray(Array sqlArray) throws SQLException {
         if (sqlArray == null) {
             return new long[0];
         }
-        Object raw = sqlArray.getArray();
-        if (raw instanceof Long[] boxed) {
-            long[] res = new long[boxed.length];
-            for (int i = 0; i < boxed.length; i++) {
-                res[i] = boxed[i];
+        try {
+            Object raw = sqlArray.getArray();
+            if (raw instanceof Long[] boxed) {
+                long[] res = new long[boxed.length];
+                for (int i = 0; i < boxed.length; i++) {
+                    res[i] = boxed[i];
+                }
+                return res;
             }
-            return res;
-        }
-        if (raw instanceof Object[] objs) {
-            long[] res = new long[objs.length];
-            for (int i = 0; i < objs.length; i++) {
-                res[i] = ((Number) objs[i]).longValue();
+            if (raw instanceof Object[] objs) {
+                long[] res = new long[objs.length];
+                for (int i = 0; i < objs.length; i++) {
+                    res[i] = ((Number) objs[i]).longValue();
+                }
+                return res;
             }
-            return res;
+            return new long[0];
+        } finally {
+            sqlArray.free();
         }
-        return new long[0];
     }
 
     private static String[] toStringArray(Array sqlArray) throws SQLException {
         if (sqlArray == null) {
             return new String[0];
         }
-        Object raw = sqlArray.getArray();
-        if (raw instanceof String[] strs) {
-            return strs;
-        }
-        if (raw instanceof Object[] objs) {
-            String[] res = new String[objs.length];
-            for (int i = 0; i < objs.length; i++) {
-                res[i] = objs[i] != null ? objs[i].toString() : "";
+        try {
+            Object raw = sqlArray.getArray();
+            if (raw instanceof String[] strs) {
+                return strs;
             }
-            return res;
+            if (raw instanceof Object[] objs) {
+                String[] res = new String[objs.length];
+                for (int i = 0; i < objs.length; i++) {
+                    res[i] = objs[i] != null ? objs[i].toString() : "";
+                }
+                return res;
+            }
+            return new String[0];
+        } finally {
+            sqlArray.free();
         }
-        return new String[0];
     }
 }

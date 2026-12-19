@@ -9,11 +9,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Convention-first PostgreSQL 19+ schema migration engine for JDK 27.
@@ -140,6 +141,7 @@ public final class Pgway {
                         throw new PgwayValidationException(nonEmptySchemaIssue());
                     }
                     connection.setAutoCommit(false);
+                    Throwable txError = null;
                     try {
                         SchemaHistoryRepository.ensureSchemaAndHistoryTable(
                             connection,
@@ -148,10 +150,15 @@ public final class Pgway {
                         );
                         connection.commit();
                     } catch (SQLException e) {
+                        txError = e;
+                        rollbackQuietly(connection, e);
+                        throw e;
+                    } catch (RuntimeException | Error e) {
+                        txError = e;
                         rollbackQuietly(connection, e);
                         throw e;
                     } finally {
-                        connection.setAutoCommit(true);
+                        SchemaHistoryRepository.restoreAutoCommit(connection, txError);
                     }
                 }
 
@@ -203,6 +210,7 @@ public final class Pgway {
                 if (matchedReplaces != null) {
                     MigrationLoader.DiscoveredMigration v1 = loaded.scripts().getFirst();
                     connection.setAutoCommit(false);
+                    Throwable txError = null;
                     try {
                         SchemaHistoryRepository.truncateHistory(connection, config.schema(), PgwayConfig.HISTORY_TABLE);
                         SchemaHistoryRepository.insertHistoryRow(
@@ -218,10 +226,15 @@ public final class Pgway {
                         connection.commit();
                         compactedFromVersion = matchedReplaces.throughVersion();
                     } catch (SQLException e) {
+                        txError = e;
+                        rollbackQuietly(connection, e);
+                        throw e;
+                    } catch (RuntimeException | Error e) {
+                        txError = e;
                         rollbackQuietly(connection, e);
                         throw e;
                     } finally {
-                        connection.setAutoCommit(true);
+                        SchemaHistoryRepository.restoreAutoCommit(connection, txError);
                     }
                 }
 
@@ -229,7 +242,7 @@ public final class Pgway {
 
                 for (MigrationScript script : pending) {
                     session.markSettingsDirty();
-                    AppliedMigration applied = executeMigration(connection, script, session.baseSettings());
+                    AppliedMigration applied = executeMigration(connection, script, session);
                     newlyApplied.add(applied);
                     if (applied.version() > currentVersion) {
                         currentVersion = applied.version();
@@ -275,6 +288,7 @@ public final class Pgway {
 
         return withLockedSession((connection, _) -> {
             connection.setAutoCommit(false);
+            Throwable txError = null;
             try {
                 SchemaHistoryRepository.ensureSchemaAndHistoryTable(
                     connection,
@@ -295,10 +309,15 @@ public final class Pgway {
                 connection.commit();
                 return row;
             } catch (SQLException e) {
+                txError = e;
+                rollbackQuietly(connection, e);
+                throw e;
+            } catch (RuntimeException | Error e) {
+                txError = e;
                 rollbackQuietly(connection, e);
                 throw e;
             } finally {
-                connection.setAutoCommit(true);
+                SchemaHistoryRepository.restoreAutoCommit(connection, txError);
             }
         });
     }
@@ -310,9 +329,13 @@ public final class Pgway {
     public ValidationResult validate() {
         MigrationLoader.LoadedHeaders headers = MigrationLoader.loadHeaders(config.source());
         List<ValidationIssue> issues = new ArrayList<>(headers.issues());
+        MigrationScript parsedV1 = null;
         for (MigrationLoader.DiscoveredMigration discovered : headers.scripts()) {
             try {
-                discovered.parse();
+                MigrationScript parsed = discovered.parse();
+                if (discovered.version() == 1) {
+                    parsedV1 = parsed;
+                }
             } catch (PgwaySqlParseException e) {
                 issues.add(new ValidationIssue(
                     ValidationErrorCode.INVALID_SQL_SCRIPT,
@@ -323,6 +346,7 @@ public final class Pgway {
             }
         }
 
+        MigrationScript preParsedV1 = parsedV1;
         withReadOnlySession((connection, historyExists) -> {
             if (historyExists) {
                 List<AppliedMigration> history = SchemaHistoryRepository.readHistory(
@@ -330,7 +354,7 @@ public final class Pgway {
                     config.schema(),
                     PgwayConfig.HISTORY_TABLE
                 );
-                if (findMatchingReplaces(headers.scripts(), history) == null) {
+                if (findMatchingReplaces(headers.scripts(), history, preParsedV1, true) == null) {
                     issues.addAll(validateAgainstHistory(headers.scripts(), history));
                 }
             } else if (SchemaHistoryRepository.schemaHasUserObjects(connection, config.schema())) {
@@ -363,13 +387,13 @@ public final class Pgway {
                 : List.of()
         );
 
-        Map<Integer, MigrationLoader.DiscoveredMigration> scriptsByVersion = new LinkedHashMap<>();
+        Map<Integer, MigrationLoader.DiscoveredMigration> scriptsByVersion = HashMap.newHashMap(loaded.scripts().size());
         for (MigrationLoader.DiscoveredMigration script : loaded.scripts()) {
             scriptsByVersion.put(script.version(), script);
         }
 
-        List<MigrationInfo> result = new ArrayList<>();
-        Map<Integer, Boolean> emittedVersions = new HashMap<>();
+        List<MigrationInfo> result = new ArrayList<>(Math.max(history.size(), loaded.scripts().size()));
+        Set<Integer> emittedVersions = HashSet.newHashSet(history.size());
         int highestApplied = 0;
 
         for (AppliedMigration row : history) {
@@ -397,11 +421,11 @@ public final class Pgway {
                 row.installedOn(),
                 row.executionMs()
             ));
-            emittedVersions.put(row.version(), true);
+            emittedVersions.add(row.version());
         }
 
         for (MigrationLoader.DiscoveredMigration script : loaded.scripts()) {
-            if (emittedVersions.containsKey(script.version())) {
+            if (emittedVersions.contains(script.version())) {
                 continue;
             }
             MigrationState state = (highestApplied > 0 && script.version() < highestApplied)
@@ -453,6 +477,7 @@ public final class Pgway {
             int realigned = 0;
 
             connection.setAutoCommit(false);
+            Throwable txError = null;
             try {
                 failedRemoved = SchemaHistoryRepository.deleteFailedRows(
                     connection,
@@ -464,7 +489,7 @@ public final class Pgway {
                 }
 
                 if (realignChecksums) {
-                    Map<Integer, MigrationLoader.DiscoveredMigration> byVersion = new HashMap<>();
+                    Map<Integer, MigrationLoader.DiscoveredMigration> byVersion = HashMap.newHashMap(loaded.scripts().size());
                     for (MigrationLoader.DiscoveredMigration script : loaded.scripts()) {
                         byVersion.put(script.version(), script);
                     }
@@ -495,10 +520,15 @@ public final class Pgway {
                 }
                 connection.commit();
             } catch (SQLException e) {
+                txError = e;
+                rollbackQuietly(connection, e);
+                throw e;
+            } catch (RuntimeException | Error e) {
+                txError = e;
                 rollbackQuietly(connection, e);
                 throw e;
             } finally {
-                connection.setAutoCommit(true);
+                SchemaHistoryRepository.restoreAutoCommit(connection, txError);
             }
             return new RepairResult(failedRemoved, realigned, details);
         });
@@ -507,7 +537,7 @@ public final class Pgway {
     private AppliedMigration executeMigration(
             Connection connection,
             MigrationScript script,
-            SchemaHistoryRepository.SessionSettings baseSettings) throws SQLException {
+            LockedSession session) throws SQLException {
         MigrationContext ctx = new MigrationContext(
             config.schema(),
             script.version(),
@@ -526,9 +556,9 @@ public final class Pgway {
                 : config.migrationStatementTimeout();
 
             if (script.directives().transactional()) {
-                return executeTransactional(connection, script, effectiveLockTimeout, effectiveStmtTimeout, baseSettings, startNanos);
+                return executeTransactional(connection, script, effectiveLockTimeout, effectiveStmtTimeout, session, startNanos);
             }
-            return executeNonTransactional(connection, script, effectiveLockTimeout, effectiveStmtTimeout, baseSettings, startNanos);
+            return executeNonTransactional(connection, script, effectiveLockTimeout, effectiveStmtTimeout, session, startNanos);
         });
     }
 
@@ -537,7 +567,7 @@ public final class Pgway {
             MigrationScript script,
             Duration lockTimeout,
             Duration statementTimeout,
-            SchemaHistoryRepository.SessionSettings baseSettings,
+            LockedSession session,
             long startNanos) throws SQLException {
         connection.setAutoCommit(false);
         SqlStatement currentStmt = null;
@@ -572,7 +602,8 @@ public final class Pgway {
         } finally {
             try {
                 connection.setAutoCommit(true);
-                SchemaHistoryRepository.restoreSessionSettings(connection, baseSettings);
+                SchemaHistoryRepository.restoreSessionSettings(connection, session.baseSettings());
+                session.clearSettingsDirty();
             } catch (SQLException _) {
                 // Handled by outer session cleanup or discarded if connection broke
             }
@@ -584,7 +615,7 @@ public final class Pgway {
             MigrationScript script,
             Duration lockTimeout,
             Duration statementTimeout,
-            SchemaHistoryRepository.SessionSettings baseSettings,
+            LockedSession session,
             long startNanos) throws SQLException {
         connection.setAutoCommit(true);
         SqlStatement currentStmt = null;
@@ -613,7 +644,8 @@ public final class Pgway {
         } catch (SQLException e) {
             int elapsedMs = elapsedMillis(startNanos);
             try {
-                SchemaHistoryRepository.restoreSessionSettings(connection, baseSettings);
+                SchemaHistoryRepository.restoreSessionSettings(connection, session.baseSettings());
+                session.clearSettingsDirty();
                 SchemaHistoryRepository.insertHistoryRow(
                     connection,
                     config.schema(),
@@ -631,10 +663,13 @@ public final class Pgway {
             config.listener().onMigrationFailed(script, ex);
             throw ex;
         } finally {
-            try {
-                SchemaHistoryRepository.restoreSessionSettings(connection, baseSettings);
-            } catch (SQLException _) {
-                // Handled by outer session cleanup or discarded if connection broke
+            if (session.settingsDirty()) {
+                try {
+                    SchemaHistoryRepository.restoreSessionSettings(connection, session.baseSettings());
+                    session.clearSettingsDirty();
+                } catch (SQLException _) {
+                    // Handled by outer session cleanup or discarded if connection broke
+                }
             }
         }
     }
@@ -692,6 +727,14 @@ public final class Pgway {
     private static ReplacesHistory findMatchingReplaces(
             List<MigrationLoader.DiscoveredMigration> scripts,
             List<AppliedMigration> history) {
+        return findMatchingReplaces(scripts, history, null, false);
+    }
+
+    private static ReplacesHistory findMatchingReplaces(
+            List<MigrationLoader.DiscoveredMigration> scripts,
+            List<AppliedMigration> history,
+            MigrationScript preParsedV1,
+            boolean v1AlreadyParsed) {
         if (history.isEmpty() || scripts.isEmpty()) {
             return null;
         }
@@ -706,10 +749,17 @@ public final class Pgway {
             return null;
         }
         MigrationScript parsedV1;
-        try {
-            parsedV1 = v1.parse();
-        } catch (PgwaySqlParseException _) {
-            return null;
+        if (v1AlreadyParsed) {
+            if (preParsedV1 == null) {
+                return null;
+            }
+            parsedV1 = preParsedV1;
+        } else {
+            try {
+                parsedV1 = v1.parse();
+            } catch (PgwaySqlParseException _) {
+                return null;
+            }
         }
         ReplacesHistory replaces = parsedV1.directives().replaces();
         if (replaces == null) {
@@ -752,7 +802,7 @@ public final class Pgway {
             List<MigrationLoader.DiscoveredMigration> scripts,
             List<AppliedMigration> history) {
         List<ValidationIssue> issues = new ArrayList<>();
-        Map<Integer, AppliedMigration> appliedByVersion = new HashMap<>(history.size() * 2);
+        Set<Integer> appliedVersions = HashSet.newHashSet(history.size());
         int highestApplied = 0;
 
         for (AppliedMigration row : history) {
@@ -766,13 +816,13 @@ public final class Pgway {
                 ));
                 continue;
             }
-            appliedByVersion.put(row.version(), row);
+            appliedVersions.add(row.version());
             if (row.version() > highestApplied) {
                 highestApplied = row.version();
             }
         }
 
-        Map<Integer, MigrationLoader.DiscoveredMigration> scriptsByVersion = new HashMap<>(scripts.size() * 2);
+        Map<Integer, MigrationLoader.DiscoveredMigration> scriptsByVersion = HashMap.newHashMap(scripts.size());
         for (MigrationLoader.DiscoveredMigration script : scripts) {
             scriptsByVersion.put(script.version(), script);
         }
@@ -803,7 +853,7 @@ public final class Pgway {
 
         if (highestApplied > 0) {
             for (MigrationLoader.DiscoveredMigration script : scripts) {
-                if (!appliedByVersion.containsKey(script.version()) && script.version() < highestApplied) {
+                if (!appliedVersions.contains(script.version()) && script.version() < highestApplied) {
                     issues.add(new ValidationIssue(
                         ValidationErrorCode.OUT_OF_ORDER_PENDING,
                         script.scriptName(),
@@ -849,35 +899,66 @@ public final class Pgway {
             boolean lockAcquired,
             long lockKey,
             Throwable primaryError) {
+        SQLException cleanupError = null;
         try {
-            if (!connection.isClosed()) {
-                if (!connection.getAutoCommit()) {
-                    try {
-                        connection.rollback();
-                    } catch (SQLException rollbackEx) {
-                        if (primaryError != null) {
-                            primaryError.addSuppressed(rollbackEx);
-                        }
-                    }
+            if (connection.isClosed()) {
+                return;
+            }
+            if (!connection.getAutoCommit()) {
+                try {
+                    connection.rollback();
+                } catch (SQLException e) {
+                    cleanupError = recordCleanupError(primaryError, cleanupError, e);
+                }
+                try {
                     connection.setAutoCommit(true);
+                } catch (SQLException e) {
+                    cleanupError = recordCleanupError(primaryError, cleanupError, e);
                 }
-                if (session != null && session.settingsDirty()) {
+            }
+            if (session != null && session.settingsDirty()) {
+                try {
                     SchemaHistoryRepository.restoreSessionSettings(connection, session.baseSettings());
+                    session.clearSettingsDirty();
+                } catch (SQLException e) {
+                    cleanupError = recordCleanupError(primaryError, cleanupError, e);
                 }
-                if (lockAcquired) {
+            }
+            if (lockAcquired) {
+                try {
                     SchemaHistoryRepository.releaseAdvisoryLock(connection, lockKey);
+                } catch (SQLException e) {
+                    cleanupError = recordCleanupError(primaryError, cleanupError, e);
                 }
-                if (connection.getAutoCommit() != originalAutoCommit) {
+            }
+            if (connection.getAutoCommit() != originalAutoCommit) {
+                try {
                     connection.setAutoCommit(originalAutoCommit);
+                } catch (SQLException e) {
+                    cleanupError = recordCleanupError(primaryError, cleanupError, e);
                 }
             }
-        } catch (SQLException cleanupEx) {
-            if (primaryError != null) {
-                primaryError.addSuppressed(cleanupEx);
-            } else {
-                throw new PgwayMigrationException("Failed to clean up PostgreSQL migration session", cleanupEx);
-            }
+        } catch (SQLException e) {
+            cleanupError = recordCleanupError(primaryError, cleanupError, e);
         }
+        if (primaryError == null && cleanupError != null) {
+            throw new PgwayMigrationException("Failed to clean up PostgreSQL migration session", cleanupError);
+        }
+    }
+
+    private static SQLException recordCleanupError(
+            Throwable primaryError,
+            SQLException existingCleanupError,
+            SQLException error) {
+        if (primaryError != null) {
+            primaryError.addSuppressed(error);
+            return existingCleanupError;
+        }
+        if (existingCleanupError == null) {
+            return error;
+        }
+        existingCleanupError.addSuppressed(error);
+        return existingCleanupError;
     }
 
     private static final class LockedSession {
@@ -894,6 +975,10 @@ public final class Pgway {
 
         void markSettingsDirty() {
             this.settingsDirty = true;
+        }
+
+        void clearSettingsDirty() {
+            this.settingsDirty = false;
         }
 
         boolean settingsDirty() {
